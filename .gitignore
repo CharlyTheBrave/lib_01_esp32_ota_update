@@ -1,0 +1,18 @@
+# Ignore all files by default. Allow public repository files individually.
+*
+!/.gitignore
+!/README.md
+!/library.json
+!/library.properties
+!/platformio.ini
+!/version.txt
+
+# Allow parent directories so Git can reach the listed files.
+!/src/
+!/src/ota_update.cpp
+!/src/ota_update.h
+!/scripts/
+!/scripts/ota_release.py
+!/examples/
+!/examples/SignedOta/
+!/examples/SignedOta/SignedOta.ino

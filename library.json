@@ -1,0 +1,22 @@
+{
+  "name": "lib_01_esp32_ota_update",
+  "version": "0.1.0",
+  "description": "Signed HTTPS firmware updates for Arduino ESP32 projects",
+  "keywords": ["esp32", "ota", "firmware"],
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "headers": "ota_update.h",
+  "export": {
+    "include": [
+      ".gitignore",
+      "README.md",
+      "library.json",
+      "library.properties",
+      "src",
+      "examples/SignedOta/SignedOta.ino",
+      "scripts/ota_release.py",
+      "platformio.ini",
+      "version.txt"
+    ]
+  }
+}
