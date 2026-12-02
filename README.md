@@ -5,6 +5,8 @@ the published version, can display release information, and decides when to
 install the update. The library downloads the update over HTTPS and verifies
 the ECDSA P-256 signature before selecting the next boot slot.
 
+For a working "example application" using this library also see https://github.com/CharlyTheBrave/test_01_otademo
+
 ## Integration
 
 The library requires Arduino-ESP32 3.3.x with ESP-IDF 5.5, a network connection,
