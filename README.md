@@ -48,7 +48,18 @@ should run from the same task.
 4. Once the update is approved, call
    `installUpdate(release, installedVersion, otaPublicKey)`.
    A return value greater than `0` means the next boot slot has been selected.
-   The application restarts the device with `ESP.restart()`.
+   The application restarts the device with `ESP.restart()`. An optional
+   fourth argument `void (*progress)(size_t done, size_t total)` is called
+   after every downloaded 2 KB block, for example to draw a progress bar.
+
+After a failed call, `lastError()` returns a short English reason for display,
+for example `version file: HTTP 404 (not found)`,
+`firmware: release 5 does not match published 6` or
+`firmware: signature rejected`. It is empty after a successful call and when
+`quickCheck` found no newer version. `lastPublishedVersion()` returns the
+version the last `quickCheck` read, also when it is not newer than the
+installed one (0 if the file could not be read). The library also logs every
+step on `Serial`.
 
 ## Preparing the signing key
 
@@ -97,7 +108,9 @@ each update, increment `version.txt` and run the release target.
 pio run -t ota-release
 ```
 
-The target uses `espsecure` to sign the OTA package and verify its signature
+The target uses `espsecure` (from the `tool-esptool` package, or with the
+pioarduino platform `python -m espsecure` of the PlatformIO environment) to
+sign the OTA package and verify its signature
 against the exported public key. The signed package and build metadata are
 written to `.pio/build/<env>/ota/firmware.bin` and
 `.pio/build/<env>/ota/build-info.json`. The regular application binary for
@@ -112,7 +125,8 @@ USB flashing is at `.pio/build/<env>/firmware.bin`.
 For public GitHub releases, you can use
 `https://github.com/<owner>/<repo>/releases/latest/download/firmware.bin`
 as the firmware URL. The library fetches the tag, title, and release notes
-when available. An optional `build-info.json` asset supplies the `built_at`
+(the first `OtaUpdate::releaseNotesMaxCharacters` = 512 characters) when
+available. An optional `build-info.json` asset supplies the `built_at`
 field when its numeric `firmware_version` matches the package header.
 
 The package contains `OTA1`, a little-endian `uint32` version, the application

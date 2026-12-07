@@ -1,6 +1,8 @@
 #include "ota_update.h"
 
 #include <Arduino.h>
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -16,6 +18,26 @@ namespace {
 constexpr size_t headerSize = 8;
 constexpr size_t signatureSize = 68; // espsecure V1: four zero bytes, then P-256 r || s
 constexpr uint32_t releaseInfoInterval = 300000;
+
+char errorText[96] = "";
+uint32_t publishedSeen = 0;
+
+void clearError() {
+    errorText[0] = '\0';
+}
+
+// Record why the current call fails. The first (most specific) reason wins, so callers further up
+// do not overwrite it with a more general one.
+void setError(const char *format, ...) __attribute__((format(printf, 1, 2)));
+void setError(const char *format, ...) {
+    if (errorText[0] != '\0') {
+        return;
+    }
+    va_list args;
+    va_start(args, format);
+    vsnprintf(errorText, sizeof(errorText), format, args);
+    va_end(args);
+}
 
 size_t getRequestLineLength(const char *url) {
     const char *schemeEnd = strstr(url, "://");
@@ -52,17 +74,19 @@ esp_err_t recordRedirect(esp_http_client_event_t *event) {
     return ESP_OK;
 }
 
-int64_t openRelease(esp_http_client_handle_t http, HttpTrace &trace, const char *label = "OTA") {
+// label names the requested asset in log lines and error texts ("version file", "firmware", ...).
+int64_t openRelease(esp_http_client_handle_t http, HttpTrace &trace, const char *label) {
     for (int redirects = 0; redirects <= 5; ++redirects) {
         if (trace.requestLineLength > 0) {
-            Serial.printf("%s: HTTP request %d GET line: %u bytes (line buffer minimum %u, configured %d)\n",
+            Serial.printf("OTA %s: HTTP request %d GET line: %u bytes (line buffer minimum %u, configured %d)\n",
                           label, redirects + 1, static_cast<unsigned>(trace.requestLineLength),
                           static_cast<unsigned>(trace.requestLineLength + 1), OtaUpdate::httpTxBuffer);
         }
         const esp_err_t openError = esp_http_client_open(http, 0);
         if (openError != ESP_OK) {
-            Serial.printf("%s: HTTP request %d failed: %s (%d)\n",
+            Serial.printf("OTA %s: HTTP request %d failed: %s (%d)\n",
                           label, redirects + 1, esp_err_to_name(openError), static_cast<int>(openError));
+            setError("%s: connection failed (%s)", label, esp_err_to_name(openError));
             return -1;
         }
         trace.redirectRequestLineLength = 0;
@@ -70,22 +94,26 @@ int64_t openRelease(esp_http_client_handle_t http, HttpTrace &trace, const char 
         const int64_t size = esp_http_client_fetch_headers(http);
         const int status = esp_http_client_get_status_code(http);
         if (size < 0) {
-            Serial.printf("%s: HTTP response headers failed (%lld)\n", label, static_cast<long long>(size));
+            Serial.printf("OTA %s: HTTP response headers failed (%lld)\n", label, static_cast<long long>(size));
+            setError("%s: no valid HTTP response", label);
             return -1;
         }
-        Serial.printf("%s: HTTP request %d returned %d\n", label, redirects + 1, status);
+        Serial.printf("OTA %s: HTTP request %d returned %d\n", label, redirects + 1, status);
         if (status == 200) {
             return size;
         }
         if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308) {
+            setError("%s: HTTP %d%s", label, status, status == 404 ? " (not found)" : "");
             return -1;
         }
         if (redirects == 5 || esp_http_client_set_redirection(http) != ESP_OK) {
             Serial.println("OTA: redirect rejected or limit reached");
+            setError("%s: redirect rejected or limit reached", label);
             return -1;
         }
         if (esp_http_client_get_transport_type(http) != HTTP_TRANSPORT_OVER_SSL) {
             Serial.println("OTA: redirect requires HTTPS");
+            setError("%s: redirect to a non-HTTPS URL", label);
             return -1;
         }
         trace.requestLineLength = trace.redirectRequestLineLength;
@@ -120,11 +148,12 @@ bool readPublishedVersion(const char *url, uint32_t &version) {
     HttpTrace trace;
     auto http = createHttpClient(url, trace);
     if (!http) {
+        setError("version file: invalid URL or HTTP client failed");
         return false;
     }
 
     char body[16]; // Up to ten digits and optional whitespace.
-    const int64_t size = openRelease(http, trace, "OTA published version");
+    const int64_t size = openRelease(http, trace, "version file");
     const int count = size >= 0 && size < sizeof(body)
                           ? esp_http_client_read_response(http, body, size > 0 ? size : sizeof(body))
                           : -1;
@@ -133,6 +162,7 @@ bool readPublishedVersion(const char *url, uint32_t &version) {
                           esp_http_client_is_complete_data_received(http);
     esp_http_client_cleanup(http);
     if (!complete || memchr(body, '\0', count)) {
+        setError("version file: incomplete or too long");
         return false;
     }
 
@@ -140,17 +170,20 @@ bool readPublishedVersion(const char *url, uint32_t &version) {
     constexpr char whitespace[] = " \t\r\n";
     const char *digit = body + strspn(body, whitespace);
     if (*digit < '0' || *digit > '9') {
+        setError("version file: no decimal version number");
         return false;
     }
     uint32_t value = 0;
     do {
         const uint32_t next = *digit++ - '0';
         if (value > (UINT32_MAX - next) / 10) {
+            setError("version file: version number too large");
             return false;
         }
         value = value * 10 + next;
     } while (*digit >= '0' && *digit <= '9');
     if (digit[strspn(digit, whitespace)] != '\0') {
+        setError("version file: unexpected characters");
         return false;
     }
     version = value;
@@ -164,7 +197,7 @@ cJSON *fetchJson(const char *url, size_t limit) {
     if (!http) {
         return nullptr;
     }
-    const int64_t size = openRelease(http, trace, "Release info");
+    const int64_t size = openRelease(http, trace, "release info");
     const int count = size >= 0 && size <= static_cast<int64_t>(limit)
                           ? esp_http_client_read_response(http, body.get(), size > 0 ? size : limit + 1)
                           : -1;
@@ -183,7 +216,7 @@ void copyReleaseNotes(String &preview, const char *notes) {
     if (!notes) {
         return;
     }
-    constexpr size_t maxCharacters = 255;
+    constexpr size_t maxCharacters = OtaUpdate::releaseNotesMaxCharacters;
     const char *end = notes;
     for (size_t characters = 0; *end && characters < maxCharacters; ++characters) {
         ++end;
@@ -281,10 +314,14 @@ bool verifySignature(const uint8_t (&digest)[32], const uint8_t (&signature)[sig
 
 bool writeVerifiedImage(esp_http_client_handle_t http, esp_ota_handle_t update,
                         const uint8_t (&header)[headerSize], size_t remaining,
-                        const uint8_t (&publicKey)[65]) {
+                        const uint8_t (&publicKey)[65], OtaUpdate::ProgressCallback progress) {
     psa_hash_operation_t hash = PSA_HASH_OPERATION_INIT;
     bool ok = psa_hash_setup(&hash, PSA_ALG_SHA_256) == PSA_SUCCESS &&
               psa_hash_update(&hash, header, sizeof(header)) == PSA_SUCCESS;
+    const size_t total = remaining;
+    if (progress) {
+        progress(0, total);
+    }
     uint8_t buffer[2048];
     while (ok && remaining > 0) {
         const size_t count = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
@@ -292,6 +329,9 @@ bool writeVerifiedImage(esp_http_client_handle_t http, esp_ota_handle_t update,
              psa_hash_update(&hash, buffer, count) == PSA_SUCCESS &&
              esp_ota_write(update, buffer, count) == ESP_OK;
         remaining -= count;
+        if (ok && progress) {
+            progress(total - remaining, total);
+        }
     }
 
     uint8_t digest[32];
@@ -304,38 +344,48 @@ bool writeVerifiedImage(esp_http_client_handle_t http, esp_ota_handle_t update,
     psa_hash_abort(&hash);
     if (!ok) {
         Serial.println("OTA: image transfer, flash write or hashing failed");
+        setError("firmware: download, flash write or hashing failed");
         return false;
     }
     const bool valid = verifySignature(digest, signature, publicKey);
     Serial.println(valid ? "OTA: signature verified" : "OTA: signature rejected");
+    if (!valid) {
+        setError("firmware: signature rejected");
+    }
     return valid;
 }
 
 size_t readReleaseHeader(esp_http_client_handle_t http, HttpTrace &trace,
                          uint32_t installedVersion, uint32_t expectedVersion,
                          uint8_t (&header)[headerSize]) {
-    const int64_t size = openRelease(http, trace);
+    const int64_t size = openRelease(http, trace, "firmware");
     constexpr int64_t overhead = headerSize + signatureSize;
     if (size < 0) {
         return 0;
     }
     if (size <= overhead || size - overhead > UINT32_MAX) {
         Serial.printf("OTA: invalid asset length (%lld bytes)\n", static_cast<long long>(size));
+        setError("firmware: invalid or missing length (%lld bytes)", static_cast<long long>(size));
         return 0;
     }
     if (!readExact(http, header, sizeof(header)) || memcmp(header, "OTA1", 4) != 0) {
         Serial.println("OTA: invalid or incomplete release header");
+        setError("firmware: not a signed OTA package (header)");
         return 0;
     }
     const uint32_t available = uint32_t(header[4]) | (uint32_t(header[5]) << 8) |
                 (uint32_t(header[6]) << 16) | (uint32_t(header[7]) << 24);
     if (available <= installedVersion) {
         Serial.printf("OTA: no newer version (release %lu)\n", static_cast<unsigned long>(available));
+        setError("firmware: release %lu is not newer than installed %lu",
+                 static_cast<unsigned long>(available), static_cast<unsigned long>(installedVersion));
         return 0;
     }
     if (available != expectedVersion) {
         Serial.printf("OTA: release version %lu does not match published version %lu\n",
                       static_cast<unsigned long>(available), static_cast<unsigned long>(expectedVersion));
+        setError("firmware: release %lu does not match published %lu",
+                 static_cast<unsigned long>(available), static_cast<unsigned long>(expectedVersion));
         return 0;
     }
 
@@ -343,10 +393,12 @@ size_t readReleaseHeader(esp_http_client_handle_t http, HttpTrace &trace,
 }
 
 bool flashImage(esp_http_client_handle_t http, const uint8_t (&header)[headerSize],
-                size_t imageSize, uint32_t available, const uint8_t (&publicKey)[65]) {
+                size_t imageSize, uint32_t available, const uint8_t (&publicKey)[65],
+                OtaUpdate::ProgressCallback progress) {
     const auto *partition = esp_ota_get_next_update_partition(nullptr);
     if (!partition || imageSize > partition->size) {
         Serial.println("OTA: image does not fit or OTA slot unavailable");
+        setError(partition ? "firmware: image does not fit into the OTA slot" : "no OTA slot available");
         return false;
     }
     Serial.printf("OTA: downloading version %lu (%u bytes) to %s\n",
@@ -355,20 +407,23 @@ bool flashImage(esp_http_client_handle_t http, const uint8_t (&header)[headerSiz
     esp_err_t error = esp_ota_begin(partition, imageSize, &update);
     if (error != ESP_OK) {
         Serial.printf("OTA: opening flash slot failed: %s\n", esp_err_to_name(error));
+        setError("opening the OTA slot failed (%s)", esp_err_to_name(error));
         return false;
     }
-    if (!writeVerifiedImage(http, update, header, imageSize, publicKey)) {
+    if (!writeVerifiedImage(http, update, header, imageSize, publicKey, progress)) {
         esp_ota_abort(update);
         return false;
     }
     error = esp_ota_end(update);
     if (error != ESP_OK) {
         Serial.printf("OTA: image validation failed: %s\n", esp_err_to_name(error));
+        setError("firmware: image validation failed (%s)", esp_err_to_name(error));
         return false;
     }
     error = esp_ota_set_boot_partition(partition);
     if (error != ESP_OK) {
         Serial.printf("OTA: selecting boot slot failed: %s\n", esp_err_to_name(error));
+        setError("selecting the boot slot failed (%s)", esp_err_to_name(error));
         return false;
     }
     Serial.printf("OTA: version %lu installed\n", static_cast<unsigned long>(available));
@@ -384,11 +439,15 @@ bool begin() {
 }
 
 uint32_t quickCheck(const char *latestVersionUrl, uint32_t installedVersion) {
+    clearError();
+    publishedSeen = 0;
     uint32_t publishedVersion;
     if (!readPublishedVersion(latestVersionUrl, publishedVersion)) {
         Serial.println("OTA: version-latest.txt unavailable or invalid, skipping firmware download");
+        setError("version file unavailable or invalid");
         return 0;
     }
+    publishedSeen = publishedVersion;
     if (publishedVersion <= installedVersion) {
         Serial.printf("OTA: no newer version (published %lu)\n", static_cast<unsigned long>(publishedVersion));
         return 0;
@@ -398,8 +457,10 @@ uint32_t quickCheck(const char *latestVersionUrl, uint32_t installedVersion) {
 
 bool getReleaseDetails(const char *firmwareUrl, uint32_t installedVersion,
                        uint32_t publishedVersion, ReleaseDetails &details) {
+    clearError();
     details = {};
     if (publishedVersion <= installedVersion) {
+        setError("published version is not newer than the installed one");
         return false;
     }
 
@@ -407,6 +468,7 @@ bool getReleaseDetails(const char *firmwareUrl, uint32_t installedVersion,
     auto http = createHttpClient(firmwareUrl, trace);
     if (!http) {
         Serial.println("OTA: HTTP client initialization failed");
+        setError("firmware: invalid URL or HTTP client failed");
         return false;
     }
     uint8_t header[headerSize];
@@ -419,19 +481,24 @@ bool getReleaseDetails(const char *firmwareUrl, uint32_t installedVersion,
     details.version = publishedVersion;
     details.assetUrl = trace.releaseAssetUrl.isEmpty() ? firmwareUrl : trace.releaseAssetUrl.c_str();
     if (details.assetUrl.isEmpty()) {
+        setError("firmware: no asset URL");
         return false;
     }
     loadReleaseMetadata(details);
+    clearError(); // release metadata is optional; its errors do not fail this call
     return true;
 }
 
 uint32_t installUpdate(const ReleaseDetails &details, uint32_t installedVersion,
-                       const uint8_t (&publicKey)[65]) {
+                       const uint8_t (&publicKey)[65], ProgressCallback progress) {
+    clearError();
     if (details.version <= installedVersion || details.assetUrl.isEmpty() || publicKey[0] != 0x04) {
+        setError("invalid release details or public key");
         return 0;
     }
     if (!begin()) {
         Serial.println("OTA: cryptography initialization failed");
+        setError("cryptography initialization failed");
         return 0;
     }
 
@@ -439,13 +506,22 @@ uint32_t installUpdate(const ReleaseDetails &details, uint32_t installedVersion,
     auto http = createHttpClient(details.assetUrl.c_str(), trace);
     if (!http) {
         Serial.println("OTA: HTTP client initialization failed");
+        setError("firmware: invalid URL or HTTP client failed");
         return 0;
     }
     uint8_t header[headerSize];
     const size_t imageSize = readReleaseHeader(http, trace, installedVersion, details.version, header);
-    const bool installed = imageSize && flashImage(http, header, imageSize, details.version, publicKey);
+    const bool installed = imageSize && flashImage(http, header, imageSize, details.version, publicKey, progress);
     esp_http_client_cleanup(http);
     return installed ? details.version : 0;
+}
+
+const char *lastError() {
+    return errorText;
+}
+
+uint32_t lastPublishedVersion() {
+    return publishedSeen;
 }
 
 } // namespace OtaUpdate

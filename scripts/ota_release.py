@@ -46,9 +46,19 @@ env.Append(CPPPATH=[str(build)])
 
 
 def espsecure(*args):
-    package = Path(env.PioPlatform().get_package_dir("tool-esptool"))
-    executable = package / ("espsecure.exe" if os.name == "nt" else "espsecure")
-    subprocess.run([str(executable), *map(str, args)], check=True)
+    # Official espressif32 platform: espsecure executable in the tool-esptool package.
+    # pioarduino: no tool-esptool package; esptool (incl. espsecure) is installed into the
+    # PlatformIO Python environment, so run it as a module of that interpreter.
+    try:
+        package = env.PioPlatform().get_package_dir("tool-esptool")
+    except KeyError:  # package not declared by the platform (pioarduino)
+        package = None
+    executable = Path(package) / ("espsecure.exe" if os.name == "nt" else "espsecure") if package else None
+    if executable and executable.is_file():
+        command = [str(executable)]
+    else:
+        command = [env.subst("$PYTHONEXE"), "-m", "espsecure"]
+    subprocess.run([*command, *map(str, args)], check=True)
 
 
 def prepare_key(source, target, env):

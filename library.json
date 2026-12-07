@@ -1,6 +1,6 @@
 {
   "name": "lib_01_esp32_ota_update",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Signed HTTPS firmware updates for Arduino ESP32 projects",
   "keywords": ["esp32", "ota", "firmware"],
   "frameworks": "arduino",
